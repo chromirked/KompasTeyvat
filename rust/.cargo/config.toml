@@ -1,0 +1,6 @@
+# Release hygiene for MSVC builds (LLVM-MinGW/GNU uses lld 14.0 directly without self-contained GNU ld 2.44).
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "link-arg=/PDBALTPATH:%_PDB%",
+    "-C", "target-feature=+crt-static",
+]

@@ -1,0 +1,844 @@
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ViewRegistration {
+    pub map_id: i32,
+
+    pub scale: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub inliers_count: usize,
+    pub rmse: f64,
+
+    pub terrain_score: f64,
+
+    pub terrain_only: bool,
+    pub zoom_ratio_t: Option<f64>,
+    pub is_underground: bool,
+    pub candidates_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewHint {
+
+    #[default]
+    None,
+
+    RegionOcr,
+
+    RegionOcrMapOnly,
+
+    Map(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewOptions {
+
+    pub allow_terrain_only: bool,
+
+    pub translation_votes: bool,
+}
+
+impl Default for ViewOptions {
+    fn default() -> Self {
+        Self {
+            allow_terrain_only: true,
+            translation_votes: false,
+        }
+    }
+}
+
+pub(super) const VOTE_ACCEPT_INLIERS: usize = 6;
+const VOTE_MIN_INLIERS: usize = 4;
+pub(super) const VOTE_MIN_MARGIN: usize = 2;
+
+const VOTE_CELL_PX_1440: f64 = 12.0;
+const VOTE_TOL_PX_1440: f64 = 9.0;
+
+const VOTE_REFINE_TOL_PX_1440: f64 = 9.0;
+const VOTE_TOP_BINS: usize = 16;
+
+pub const VIEW_MIN_TERRAIN_3P: f64 = 0.25;
+
+pub const VIEW_MIN_TERRAIN_ONLY: f64 = 0.30;
+
+impl ViewRegistration {
+
+    pub fn is_confident(&self) -> bool {
+        if self.terrain_only {
+            return self.terrain_score >= VIEW_MIN_TERRAIN_ONLY;
+        }
+        self.inliers_count >= 4
+            || (self.inliers_count == 3 && self.terrain_score >= VIEW_MIN_TERRAIN_3P)
+    }
+
+    pub fn screen_to_world(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.scale * x + self.tx, self.scale * y + self.ty)
+    }
+
+    pub fn world_to_screen(&self, wx: f64, wy: f64) -> (f64, f64) {
+        let s = if self.scale.abs() < 1e-12 { 1e-12 } else { self.scale };
+        ((wx - self.tx) / s, (wy - self.ty) / s)
+    }
+}
+
+impl MapLocator {
+
+    pub fn locate_view_opts(
+        &self,
+        frame_bgr: ArrayView3<'_, u8>,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hint: ViewHint,
+        allow_terrain_only: bool,
+    ) -> Option<ViewRegistration> {
+        let opts = ViewOptions {
+            allow_terrain_only,
+            ..ViewOptions::default()
+        };
+        self.locate_view_with(frame_bgr, slider_res_override, hint, opts)
+    }
+
+    pub fn locate_view_with(
+        &self,
+        raw_frame: ArrayView3<'_, u8>,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hint: ViewHint,
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        let (rh, rw, rc) = raw_frame.dim();
+        if rh == 0 || rw == 0 || rc < 3 || self.db.maps.is_empty() {
+            return None;
+        }
+        let (frame_bgr, off_x, off_y, eff_slider) =
+            if let Some(act) = crate::detect_black_borders_bgr(raw_frame)
+                && (act.x > 0 || act.y > 0 || act.width < rw as i32 || act.height < rh as i32)
+            {
+                let x0 = (act.x.max(0) as usize).min(rw);
+                let y0 = (act.y.max(0) as usize).min(rh);
+                let x1 = ((act.x + act.width).max(0) as usize).min(rw);
+                let y1 = ((act.y + act.height).max(0) as usize).min(rh);
+                if y1 > y0 && x1 > x0 {
+                    (raw_frame.slice(s![y0..y1, x0..x1, ..]), x0 as f64, y0 as f64, None)
+                } else {
+                    (raw_frame, 0.0, 0.0, slider_res_override)
+                }
+            } else {
+                (raw_frame, 0.0, 0.0, slider_res_override)
+            };
+        let (h, w, c) = frame_bgr.dim();
+        let bgr3 = if c > 3 {
+            frame_bgr.slice(s![.., .., 0..3])
+        } else {
+            frame_bgr
+        };
+        let n_px = h * w;
+        let mut reg = self.locate_view_inner(bgr3, frame_bgr, n_px, eff_slider, hint, opts)?;
+        if off_x > 0.0 || off_y > 0.0 {
+            reg.tx -= reg.scale * off_x;
+            reg.ty -= reg.scale * off_y;
+        }
+        Some(reg)
+    }
+
+    fn locate_view_inner(
+        &self,
+        bgr3: ArrayView3<'_, u8>,
+        raw_src: ArrayView3<'_, u8>,
+        n_px: usize,
+        slider_res_override: Option<&ZoomSliderResult>,
+        hint: ViewHint,
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        let allow_terrain_only = opts.allow_terrain_only;
+        let (h, w, _) = bgr3.dim();
+        let layer_info = self.detect_layers_universal(bgr3);
+        let owned_slider;
+        let slider_res: Option<&ZoomSliderResult> = match slider_res_override {
+            Some(s) => Some(s),
+            None => {
+                owned_slider = ZoomSliderDetector::detect_slider(raw_src);
+                owned_slider.as_ref()
+            }
+        };
+        let zoom_t = slider_res.map(|s| s.ratio_t);
+        let known_scale_m2 = ZoomSliderDetector::get_map_scale_for_dims(slider_res, 2, w, h);
+
+        let candidates = self.detect_waypoint_candidates_with_gray(raw_src, None, None, None);
+        if candidates.len() < 2 && !allow_terrain_only {
+            return None;
+        }
+        LOCATOR_IMG_SCRATCH.with(|cell| {
+            let mut im = cell.borrow_mut();
+            if im.gray_buf.len() < n_px {
+                im.gray_buf.resize(n_px, 0);
+            }
+            let gray_s = &mut im.gray_buf[..n_px];
+            fill_gray_into(raw_src, gray_s);
+            let frame_gray = ArrayView2::from_shape((h, w), gray_s).ok()?;
+            let _terrain_scope = TerrainQueryScope::enter(frame_gray);
+            self.locate_view_with_candidates(
+                bgr3,
+                frame_gray,
+                &layer_info,
+                slider_res,
+                zoom_t,
+                known_scale_m2,
+                &candidates,
+                hint,
+                opts,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn locate_view_with_candidates(
+        &self,
+        bgr3: ArrayView3<'_, u8>,
+        frame_gray: ArrayView2<'_, u8>,
+        layer_info: &LayerInfo,
+        slider_res: Option<&ZoomSliderResult>,
+        zoom_t: Option<f64>,
+        known_scale_m2: Option<f64>,
+        candidates: &[(f64, f64, i32)],
+        hint: ViewHint,
+        opts: ViewOptions,
+    ) -> Option<ViewRegistration> {
+        let allow_terrain_only = opts.allow_terrain_only;
+        let (h, w, _) = bgr3.dim();
+        let (target_map_id, target_area_id) = match hint {
+            ViewHint::None => (None, None),
+            ViewHint::RegionOcr => {
+                let (m, a, _) = self.detect_region_name(bgr3);
+                (m, a)
+            }
+            ViewHint::RegionOcrMapOnly => (self.detect_region_name(bgr3).0, None),
+            ViewHint::Map(mid) => (self.db.maps.contains_key(&mid).then_some(mid), None),
+        };
+        let is_ug_hint = layer_info.is_underground;
+        let ug_floors = if is_ug_hint { layer_info.total_floors } else { 0 };
+
+        let primary_indices = |wps: &[WaypointEntry]| -> Vec<usize> {
+            let p: Vec<usize> = wps
+                .iter()
+                .enumerate()
+                .filter_map(|(i, wp)| wp.is_primary.then_some(i))
+                .collect();
+            if p.len() >= 2 { p } else { (0..wps.len()).collect() }
+        };
+
+        type CandidateMatch<'b> = (&'b MapMeta, Vec<InlierPair<'b>>, f64, [f64; 2], f64);
+        let mut best: Option<CandidateMatch<'_>> = None;
+        let mut terrain_only = false;
+
+        if candidates.len() >= 2
+            && let Some(t_mid) = target_map_id
+            && t_mid != 2
+            && let Some(mdata) = self.db.map(t_mid)
+        {
+            let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, t_mid, w, h);
+            let base_s = strict_sub
+                .unwrap_or_else(|| map_base_scale_cfg(t_mid) * inv_ui_scale_1440(w, h));
+            let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
+            let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
+            for &lim in lims {
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                    candidates,
+                    t_mid,
+                    &mdata.waypoints,
+                    &all_idx,
+                    lim,
+                    w,
+                    h,
+                    base_s,
+                    None,
+                    None,
+                    true,
+                    strict_sub,
+                    Some(frame_gray),
+                    is_ug_hint,
+                    ug_floors,
+                ) {
+                    best = Some((mdata, inl, sc, t_vec, rmse));
+                    break;
+                }
+            }
+        }
+
+        if best.is_none()
+            && candidates.len() >= 2
+            && (target_map_id == Some(2) || target_map_id.is_none())
+            && let Some(m2) = self.db.map(2)
+        {
+            let strict_m2 = known_scale_m2;
+            let base_m2 = strict_m2.unwrap_or(1.12);
+            let prim_idx = primary_indices(&m2.waypoints);
+
+            let mut votes: Option<MatchResult<'_>> = None;
+            if opts.translation_votes
+                && let Some(s) = strict_m2
+            {
+                votes = self.match_by_translation_votes_with_dims(candidates, &m2.waypoints, &prim_idx, s, w, h);
+                if let Some(v) = votes.as_ref()
+                    && v.0.len() >= VOTE_ACCEPT_INLIERS
+                {
+                    best = Some((m2, v.0.clone(), v.1, v.2, v.3));
+                }
+            }
+
+            if best.is_none() && zoom_t.is_some_and(|t| t <= 0.12) {
+                let major_idx: Vec<usize> = prim_idx
+                    .iter()
+                    .copied()
+                    .filter(|&i| matches!(m2.waypoints[i].label_id, 2 | 154))
+                    .collect();
+                if major_idx.len() >= 2
+                    && let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                        candidates,
+                        2,
+                        &m2.waypoints,
+                        &major_idx,
+                        26,
+                        w,
+                        h,
+                        base_m2,
+                        target_area_id,
+                        None,
+                        target_area_id.is_some(),
+                        strict_m2,
+                        Some(frame_gray),
+                        is_ug_hint,
+                        ug_floors,
+                    )
+                {
+                    best = Some((m2, inl, sc, t_vec, rmse));
+                }
+            }
+
+            if best.is_none() {
+                let lims: &[usize] = if candidates.len() > 12 { &[12, 18] } else { &[12] };
+                for &lim in lims {
+                    if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                        candidates,
+                        2,
+                        &m2.waypoints,
+                        &prim_idx,
+                        lim,
+                        w,
+                        h,
+                        base_m2,
+                        target_area_id,
+                        None,
+                        target_area_id.is_some(),
+                        strict_m2,
+                        Some(frame_gray),
+                        is_ug_hint,
+                        ug_floors,
+                    ) {
+                        best = Some((m2, inl, sc, t_vec, rmse));
+                        break;
+                    }
+                }
+            }
+
+            if best.is_none() && m2.waypoints.len() > prim_idx.len() {
+                let all_idx: Vec<usize> = (0..m2.waypoints.len()).collect();
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                    candidates,
+                    2,
+                    &m2.waypoints,
+                    &all_idx,
+                    14,
+                    w,
+                    h,
+                    base_m2,
+                    target_area_id,
+                    None,
+                    target_area_id.is_some(),
+                    strict_m2,
+                    Some(frame_gray),
+                    is_ug_hint,
+                    ug_floors,
+                ) {
+                    best = Some((m2, inl, sc, t_vec, rmse));
+                }
+            }
+
+            if let Some(v) = votes
+                && best.as_ref().is_none_or(|b| b.1.len() + VOTE_MIN_MARGIN <= v.0.len())
+            {
+                best = Some((m2, v.0, v.1, v.2, v.3));
+            }
+        }
+
+        if best.is_none()
+            && candidates.len() >= 2
+            && target_map_id.is_none()
+            && target_area_id.is_none()
+        {
+            for &mid in &self.shared.map_order {
+                if mid == 2 {
+                    continue;
+                }
+                let Some(mdata) = self.db.map(mid) else {
+                    continue;
+                };
+                let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, mid, w, h);
+                let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
+                let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
+                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+                    candidates,
+                    mid,
+                    &mdata.waypoints,
+                    &all_idx,
+                    10,
+                    w,
+                    h,
+                    base_s,
+                    None,
+                    None,
+                    false,
+                    strict_sub,
+                    Some(frame_gray),
+                    is_ug_hint,
+                    ug_floors,
+                ) {
+                    best = Some((mdata, inl, sc, t_vec, rmse));
+                    break;
+                }
+            }
+        }
+
+        if allow_terrain_only
+            && let Some((mdata, ref inl, sc, t_vec, _)) = best
+            && !is_ug_hint
+            && slider_res.is_some()
+            && inl.len() <= 4
+        {
+            let inl_len = inl.len();
+            let fb_mid = target_map_id
+                .filter(|mid| self.db.maps.contains_key(mid))
+                .unwrap_or(mdata.id);
+            let t_sc_opt = if self.has_terrain_for_map(mdata.id) {
+                self.score_terrain_alignment_checked(
+                    Some(frame_gray),
+                    mdata.id,
+                    sc,
+                    t_vec[0],
+                    t_vec[1],
+                    8,
+                )
+            } else {
+                None
+            };
+            let t_sc = t_sc_opt.unwrap_or(0.0);
+            let mut guard_overrode = false;
+            if self.has_terrain_for_map(fb_mid)
+                && t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
+                && let Some(fb_scale) =
+                    ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
+                && let Some(alt) =
+                    self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
+            {
+                let alt_t = self.score_terrain_alignment(
+                    Some(frame_gray),
+                    fb_mid,
+                    alt.1,
+                    alt.2[0],
+                    alt.2[1],
+                    8,
+                );
+                if should_terrain_guard_override(
+                    inl_len,
+                    mdata.id,
+                    sc,
+                    t_vec,
+                    t_sc,
+                    fb_mid,
+                    alt.1,
+                    alt.2,
+                    alt_t,
+                    w,
+                    h,
+                ) && let Some(fb_mdata) = self.db.map(fb_mid)
+                {
+                    terrain_only = alt.0.is_empty();
+                    best = Some((fb_mdata, alt.0, alt.1, alt.2, alt.3));
+                    guard_overrode = true;
+                }
+            }
+            if !guard_overrode
+                && inl_len <= 3
+                && t_sc_opt.is_some_and(|v| v < WEAK_MATCH_TERRAIN_REJECT_THRESH)
+            {
+                best = None;
+            }
+        }
+
+        if let Some((mdata, ref inl, sc, t_vec, _)) = best
+            && is_ug_hint
+            && !self.passes_underground_weak_match_guard(
+                frame_gray,
+                mdata.id,
+                inl,
+                sc,
+                t_vec,
+                (w as f64 * 0.5, h as f64 * 0.5),
+                layer_info.total_floors,
+                target_area_id,
+                known_scale_m2,
+                200.0,
+                350.0,
+            )
+        {
+            best = None;
+        }
+
+        if allow_terrain_only && best.is_none() && slider_res.is_some() {
+            let fallback_mid = target_map_id
+                .filter(|mid| self.db.maps.contains_key(mid))
+                .or_else(|| self.db.maps.contains_key(&2).then_some(2));
+            if let Some(fb_mid) = fallback_mid
+                && let Some(fb_scale) =
+                    ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
+                && let Some(res) = self.match_zero_waypoint_terrain_ug(
+                    frame_gray,
+                    fb_mid,
+                    fb_scale,
+                    target_area_id,
+                    is_ug_hint,
+                )
+                && let Some(mdata) = self.db.map(fb_mid)
+            {
+                terrain_only = true;
+                best = Some((mdata, res.0, res.1, res.2, res.3));
+            }
+        }
+
+        let (mdata, inliers, mut scale, t_vec, mut rmse) = best?;
+        let mut tx = t_vec[0];
+        let mut ty = t_vec[1];
+        let terrain_score = if !inliers.is_empty() {
+            let scale_ui = ui_scale_1440(w, h);
+            let adj = Self::compensate_inliers_screen_anchors(&inliers, scale_ui);
+            if adj.len() >= 2 {
+                if let Some((lsq_s, lsq_tx, lsq_ty, lsq_rmse)) = Self::fit_isometric_lsq(&adj)
+                    && (lsq_s - scale).abs() / scale.max(1e-6) <= 0.06
+                {
+                    scale = lsq_s;
+                    tx = lsq_tx;
+                    ty = lsq_ty;
+                    rmse = lsq_rmse;
+                } else {
+                    let nf = adj.len() as f64;
+                    tx = adj.iter().map(|&(s, wp)| wp.x_pos - scale * s.0).sum::<f64>() / nf;
+                    ty = adj.iter().map(|&(s, wp)| wp.y_pos - scale * s.1).sum::<f64>() / nf;
+                }
+            } else {
+                let (s0, w0) = adj[0];
+                tx = w0.x_pos - scale * s0.0;
+                ty = w0.y_pos - scale * s0.1;
+            }
+            if WORLD_ANCHOR_MAP_IDS.contains(&mdata.id) {
+                ty += WORLD_ANCHOR_Y_OFFSET;
+            }
+            let (tx_ref, ty_ref, terr_ok, refine_peak) = self
+                .refine_transform_with_terrain_and_peak(
+                    Some(frame_gray),
+                    mdata.id,
+                    scale,
+                    tx,
+                    ty,
+                    12,
+                    layer_info.is_underground,
+                );
+            if terr_ok {
+                tx = tx_ref;
+                ty = ty_ref;
+            }
+            if !terr_ok && layer_info.is_underground {
+                refine_peak.unwrap_or(0.0)
+            } else {
+                self.score_terrain_alignment_ug(
+                    Some(frame_gray),
+                    mdata.id,
+                    scale,
+                    tx,
+                    ty,
+                    if layer_info.is_underground { 12 } else { 8 },
+                    layer_info.is_underground,
+                )
+            }
+        } else {
+            self.score_terrain_alignment_ug(
+                Some(frame_gray),
+                mdata.id,
+                scale,
+                tx,
+                ty,
+                if layer_info.is_underground { 12 } else { 8 },
+                layer_info.is_underground,
+            )
+        };
+        Some(ViewRegistration {
+            map_id: mdata.id,
+            scale,
+            tx,
+            ty,
+            inliers_count: inliers.len(),
+            rmse,
+            terrain_score,
+            terrain_only,
+            zoom_ratio_t: zoom_t,
+            is_underground: layer_info.is_underground,
+            candidates_count: candidates.len(),
+        })
+    }
+}
+
+impl MapLocator {
+
+    #[cfg(test)]
+    pub(super) fn match_by_translation_votes<'a>(
+        &self,
+        candidates: &[(f64, f64, i32)],
+        wps: &'a [WaypointEntry],
+        idx: &[usize],
+        scale: f64,
+        frame_h: usize,
+    ) -> Option<MatchResult<'a>> {
+        let frame_w = (frame_h.max(1) * 16).div_ceil(9);
+        self.match_by_translation_votes_with_dims(candidates, wps, idx, scale, frame_w, frame_h)
+    }
+
+    pub(super) fn match_by_translation_votes_with_dims<'a>(
+        &self,
+        candidates: &[(f64, f64, i32)],
+        wps: &'a [WaypointEntry],
+        idx: &[usize],
+        scale: f64,
+        frame_w: usize,
+        frame_h: usize,
+    ) -> Option<MatchResult<'a>> {
+        if candidates.len() < VOTE_MIN_INLIERS || idx.len() < VOTE_MIN_INLIERS || scale.is_nan() || scale <= 0.0 {
+            return None;
+        }
+        let ui = ui_scale_1440(frame_w, frame_h);
+        let cell = scale * VOTE_CELL_PX_1440 * ui;
+        let tol = scale * VOTE_TOL_PX_1440 * ui;
+        let offs: Vec<(f64, f64)> = idx.iter().map(|&i| icon_anchor_offset_px(wps[i].label_id, ui)).collect();
+        let mut bins: HashMap<(i64, i64), (u32, f64, f64)> = HashMap::new();
+        for c in candidates {
+            for (k, &i) in idx.iter().enumerate() {
+                let (ox, oy) = offs[k];
+                let tx = wps[i].x_pos - scale * (c.0 + ox);
+                let ty = wps[i].y_pos - scale * (c.1 + oy);
+                let e = bins
+                    .entry(((tx / cell).floor() as i64, (ty / cell).floor() as i64))
+                    .or_insert((0, 0.0, 0.0));
+                e.0 += 1;
+                e.1 += tx;
+                e.2 += ty;
+            }
+        }
+        let mut top: Vec<_> =
+            bins.into_iter().filter(|(_, b)| b.0 >= 2).collect();
+        top.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        top.truncate(VOTE_TOP_BINS);
+
+        let collect_inliers = |center: [f64; 2], max_d: f64| -> (Vec<InlierPair<'a>>, f64) {
+            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+            for (ci, c) in candidates.iter().enumerate() {
+                let mut bestd = max_d;
+                let mut bestk = None;
+                for (k, &i) in idx.iter().enumerate() {
+                    let (ox, oy) = offs[k];
+                    let d = (wps[i].x_pos - (scale * (c.0 + ox) + center[0]))
+                        .hypot(wps[i].y_pos - (scale * (c.1 + oy) + center[1]));
+                    if d < bestd {
+                        bestd = d;
+                        bestk = Some(k);
+                    }
+                }
+                if let Some(k) = bestk {
+                    pairs.push((bestd, ci, k));
+                }
+            }
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut used = vec![false; idx.len()];
+            let mut inl: Vec<InlierPair<'a>> = Vec::new();
+            let mut sq = 0.0;
+            for (d, ci, k) in pairs {
+                if !used[k] {
+                    used[k] = true;
+                    inl.push((candidates[ci], &wps[idx[k]]));
+                    sq += (d / scale) * (d / scale);
+                }
+            }
+            let rmse = if inl.is_empty() {
+                f64::INFINITY
+            } else {
+                (sq / inl.len() as f64).sqrt()
+            };
+            (inl, rmse)
+        };
+
+        let mut hyps: Vec<(Vec<InlierPair<'a>>, [f64; 2], f64)> = Vec::new();
+        for &(_, (n, sx, sy)) in &top {
+            let t = [sx / f64::from(n), sy / f64::from(n)];
+            let (inl, rmse) = collect_inliers(t, tol);
+            if !inl.is_empty() {
+                hyps.push((inl, t, rmse));
+            }
+        }
+        hyps.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.2.total_cmp(&b.2)));
+        let best = hyps.first()?;
+        if best.0.len() < VOTE_MIN_INLIERS {
+            return None;
+        }
+
+        let runner = hyps
+            .iter()
+            .skip(1)
+            .find(|h| (h.1[0] - best.1[0]).hypot(h.1[1] - best.1[1]) > 3.0 * cell)
+            .map_or(0, |h| h.0.len());
+        if best.0.len() < runner + VOTE_MIN_MARGIN {
+            return None;
+        }
+        let (inl, t, rmse) = hyps.swap_remove(0);
+
+        let median_f64 = |vals: &mut [f64]| -> f64 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let m = vals.len();
+            if m % 2 == 1 {
+                vals[m / 2]
+            } else {
+                0.5 * (vals[m / 2 - 1] + vals[m / 2])
+            }
+        };
+        let mut txs = Vec::with_capacity(inl.len());
+        let mut tys = Vec::with_capacity(inl.len());
+        for &(c, wp) in &inl {
+            let (ox, oy) = icon_anchor_offset_px(wp.label_id, ui);
+            txs.push(wp.x_pos - scale * (c.0 + ox));
+            tys.push(wp.y_pos - scale * (c.1 + oy));
+        }
+        let t_med = [median_f64(&mut txs), median_f64(&mut tys)];
+
+        let refine_tol = scale * VOTE_REFINE_TOL_PX_1440 * ui;
+        let (ref_inl, _) = collect_inliers(t_med, refine_tol);
+        if ref_inl.len() < VOTE_MIN_INLIERS {
+            return Some((inl, scale, t, rmse));
+        }
+
+        let nf = ref_inl.len() as f64;
+        let mut sum_tx = 0.0;
+        let mut sum_ty = 0.0;
+        let mut ref_ts = Vec::with_capacity(ref_inl.len());
+        for &(c, wp) in &ref_inl {
+            let (ox, oy) = icon_anchor_offset_px(wp.label_id, ui);
+            let tx_i = wp.x_pos - scale * (c.0 + ox);
+            let ty_i = wp.y_pos - scale * (c.1 + oy);
+            sum_tx += tx_i;
+            sum_ty += ty_i;
+            ref_ts.push((tx_i, ty_i));
+        }
+        let t_ref = [sum_tx / nf, sum_ty / nf];
+        let sq: f64 = ref_ts
+            .iter()
+            .map(|&(tx_i, ty_i)| {
+                let dx = (tx_i - t_ref[0]) / scale;
+                let dy = (ty_i - t_ref[1]) / scale;
+                dx * dx + dy * dy
+            })
+            .sum();
+        Some((ref_inl, scale, t_ref, (sq / nf).sqrt()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reg(inliers: usize, terrain: f64, terrain_only: bool) -> ViewRegistration {
+        ViewRegistration {
+            map_id: 2,
+            scale: 0.75,
+            tx: -1200.0,
+            ty: 340.0,
+            inliers_count: inliers,
+            rmse: 2.0,
+            terrain_score: terrain,
+            terrain_only,
+            zoom_ratio_t: Some(0.5),
+            is_underground: false,
+            candidates_count: 10,
+        }
+    }
+
+    #[test]
+    fn confidence_gate_rejects_weak_three_point_and_terrain_only_matches() {
+        assert!(reg(4, 0.0, false).is_confident());
+        assert!(reg(3, VIEW_MIN_TERRAIN_3P, false).is_confident());
+        assert!(!reg(3, 0.20, false).is_confident(), "every wrong e3 match was 3-point, terrain <= 0.20");
+        assert!(!reg(2, 0.9, false).is_confident());
+        assert!(reg(0, VIEW_MIN_TERRAIN_ONLY, true).is_confident());
+        assert!(!reg(0, 0.18, true).is_confident());
+    }
+
+    #[test]
+    fn screen_world_round_trip() {
+        let r = reg(5, 0.4, false);
+        let (wx, wy) = r.screen_to_world(1280.0, 720.0);
+        let (sx, sy) = r.world_to_screen(wx, wy);
+        assert!((sx - 1280.0).abs() < 1e-9 && (sy - 720.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn translation_votes_recenters_across_cell_boundary_and_prunes_outlier() {
+        let absent = PathBuf::from("__absent_unit_test_asset__");
+        let loc = MapLocator::with_paths(
+            LocatorPaths {
+                db_path: Some(absent.clone()),
+                terrain_npz_path: Some(absent.clone()),
+                cave_masks_npz_path: Some(absent.clone()),
+                ui_anchors_npz_path: Some(absent.clone()),
+                legacy_underground_db_path: Some(absent),
+            },
+            None,
+        );
+
+        let txs = [2.2, 2.4, 11.2, 11.4, 11.6, 11.8, 12.4, 12.6, 19.2];
+        let mut candidates = Vec::with_capacity(txs.len());
+        let mut wps = Vec::with_capacity(txs.len());
+        for (i, &tx_i) in txs.iter().enumerate() {
+            let sx = 200.0 + (i as f64) * 180.0;
+            let sy = 300.0 + ((i % 3) as f64) * 200.0;
+            candidates.push((sx, sy, 100));
+            wps.push(WaypointEntry {
+                id: (i + 1) as i64,
+                label_id: 3,
+                is_primary: true,
+                x_pos: sx + tx_i,
+                y_pos: sy + 5.0 + 6.0,
+                area_id: 1,
+                map_id: 2,
+                z_level: 0,
+                icon_sign: 0,
+                point_group: None,
+            });
+        }
+        let idx: Vec<usize> = (0..wps.len()).collect();
+        let (inl, sc, t_ref, _) = loc
+            .match_by_translation_votes(&candidates, &wps, &idx, 1.0, 1440)
+            .expect("expected translation-vote match");
+        assert!((sc - 1.0).abs() < 1e-12);
+
+        let mut got_ids: Vec<i64> = inl.iter().map(|(_, wp)| wp.id).collect();
+        got_ids.sort_unstable();
+        assert_eq!(got_ids, vec![3, 4, 5, 6, 7, 8, 9], "got ids={got_ids:?}");
+        assert!(
+            (t_ref[0] - 12.8857).abs() < 0.05 && (t_ref[1] - 6.0).abs() < 1e-6,
+            "unexpected refined mean translation: {t_ref:?}"
+        );
+    }
+}

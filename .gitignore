@@ -1,0 +1,60 @@
+# Rust / Cargo build outputs
+/rust/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Release / distribution binaries
+/dist/
+*.exe
+*.dll
+*.msi
+*.zip
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.srt
+
+# Local handoff, authoring files and credentials
+/HANDOFF.md
+/docs/amethyst.html
+/tools/build_preview.py
+/assets/icons/paimon_raw.png
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.dpapi
+*.sig
+*.pem
+credentials.json
+__pycache__/
+
+# Runtime caches, WebView2 profiles, and user state
+webview2_profile/
+EBWebView/
+overlay_state/
+public_icons/
+public_bundles/
+farming_catalog/
+progress.json
+cookies.json
+*.npz
+/cache/
+/tiles/
+/ug_overlays/
+*.log
+*.tmp
+*.bak
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kt-core",
+    "crates/kt-win32",
+    "crates/kt-net",
+    "crates/kt-cv",
+    "crates/kt-hud",
+    "crates/kt-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+zip = { version = "9", default-features = false, features = ["deflate"] }
+md-5 = "0.10"
+
+windows = "0.62"
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "blocking"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg", "gif"] }
+axum = { version = "0.8" }
+
+tiny-skia = "0.12"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+
+rayon = "1.12"
+ndarray = "0.17"
+rustfft = "6"
+
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+wry = "0.51"
+tao = "0.33"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winresource = "0.1"
+
+kt-core = { path = "crates/kt-core" }
+kt-win32 = { path = "crates/kt-win32" }
+kt-net = { path = "crates/kt-net" }
+kt-cv = { path = "crates/kt-cv" }
+kt-hud = { path = "crates/kt-hud" }
+
+[profile.dev]
+debug = "line-tables-only"
+codegen-units = 256
+incremental = true
+
+[profile.dev.package.rustfft]
+opt-level = 2
+
+[profile.dev.package.ndarray]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+panic = "abort"

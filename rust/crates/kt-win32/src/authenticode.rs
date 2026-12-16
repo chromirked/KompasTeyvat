@@ -1,0 +1,520 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::ptr::null_mut;
+use windows::Win32::Foundation::{
+    CERT_E_UNTRUSTEDROOT, HANDLE, HWND, TRUST_E_BAD_DIGEST, TRUST_E_EXPLICIT_DISTRUST,
+    TRUST_E_NOSIGNATURE, TRUST_E_SUBJECT_FORM_UNKNOWN,
+};
+use windows::Win32::Security::Cryptography::{
+    CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_X500_NAME_STR,
+    CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore,
+    CertFreeCertificateContext, CertNameToStrW, CryptMsgClose, CryptMsgGetParam,
+    CryptQueryObject, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+};
+use windows::Win32::Security::WinTrust::{
+    WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
+    WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+    WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTD_UICONTEXT_EXECUTE, WinVerifyTrust,
+};
+use windows::core::PCWSTR;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticodeStatus {
+
+    Valid { signer_subject: String },
+
+    Unsigned,
+
+    UnknownFormat,
+
+    Invalid { code: u32, reason: String },
+}
+
+struct WinTrustStateGuard<'a> {
+    hwnd: HWND,
+    action_id: &'a mut windows::core::GUID,
+    data: &'a mut WINTRUST_DATA,
+    verified: bool,
+}
+
+impl Drop for WinTrustStateGuard<'_> {
+    fn drop(&mut self) {
+        if self.verified {
+            self.data.dwStateAction = WTD_STATEACTION_CLOSE;
+
+            unsafe {
+                let _ = WinVerifyTrust(
+                    self.hwnd,
+                    self.action_id,
+                    (self.data as *mut WINTRUST_DATA).cast(),
+                );
+            }
+        }
+    }
+}
+
+struct CertStoreGuard(HCERTSTORE);
+
+impl Drop for CertStoreGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+
+            unsafe {
+                let _ = CertCloseStore(Some(self.0), 0);
+            }
+        }
+    }
+}
+
+struct CryptMsgGuard(*mut c_void);
+
+impl Drop for CryptMsgGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+
+            unsafe {
+                let _ = CryptMsgClose(Some(self.0));
+            }
+        }
+    }
+}
+
+struct CertContextGuard(*const CERT_CONTEXT);
+
+impl Drop for CertContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+
+            unsafe {
+                let _ = CertFreeCertificateContext(Some(self.0));
+            }
+        }
+    }
+}
+
+fn encode_wide_nul(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn extract_embedded_signer_subject(wide_path: &[u16]) -> Option<String> {
+    let mut store = HCERTSTORE::default();
+    let mut msg: *mut c_void = null_mut();
+
+    unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            wide_path.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            None,
+            None,
+            None,
+            Some(&mut store),
+            Some(&mut msg),
+            None,
+        )
+        .ok()?;
+    }
+    let _store_guard = CertStoreGuard(store);
+    let _msg_guard = CryptMsgGuard(msg);
+    if store.is_invalid() || msg.is_null() {
+        return None;
+    }
+
+    let mut cb_signer = 0u32;
+
+    unsafe {
+        CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, None, &mut cb_signer).ok()?;
+    }
+    if cb_signer < size_of::<CMSG_SIGNER_INFO>() as u32 {
+        return None;
+    }
+
+    let mut buf = vec![0u64; (cb_signer as usize).div_ceil(size_of::<u64>())];
+
+    unsafe {
+        CryptMsgGetParam(
+            msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            Some(buf.as_mut_ptr().cast()),
+            &mut cb_signer,
+        )
+        .ok()?;
+    }
+    let signer_info = unsafe { &*buf.as_ptr().cast::<CMSG_SIGNER_INFO>() };
+
+    let cert_lookup = CERT_INFO {
+        Issuer: signer_info.Issuer,
+        SerialNumber: signer_info.SerialNumber,
+        ..Default::default()
+    };
+
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            Some((&cert_lookup as *const CERT_INFO).cast()),
+            None,
+        )
+    };
+    if cert_ctx.is_null() {
+        return None;
+    }
+    let _ctx_guard = CertContextGuard(cert_ctx);
+
+    let cert_info_ref = unsafe {
+        let info = (*cert_ctx).pCertInfo;
+        if info.is_null() {
+            return None;
+        }
+        &(*info).Subject
+    };
+
+    let needed = unsafe { CertNameToStrW(X509_ASN_ENCODING, cert_info_ref, CERT_X500_NAME_STR, None) };
+    if needed <= 1 {
+        return None;
+    }
+    let mut subject_buf = vec![0u16; needed as usize];
+
+    let written = unsafe {
+        CertNameToStrW(
+            X509_ASN_ENCODING,
+            cert_info_ref,
+            CERT_X500_NAME_STR,
+            Some(&mut subject_buf),
+        )
+    };
+    if written <= 1 {
+        return None;
+    }
+    let end = subject_buf.iter().position(|&c| c == 0).unwrap_or(subject_buf.len());
+    let subject = String::from_utf16_lossy(&subject_buf[..end]).trim().to_owned();
+    if subject.is_empty() {
+        None
+    } else {
+        Some(subject)
+    }
+}
+
+pub fn verify_authenticode_signature(path: &Path) -> AuthenticodeStatus {
+    if !path.is_file() {
+        return AuthenticodeStatus::Invalid {
+            code: 0x8007_0002,
+            reason: "file_not_found".to_owned(),
+        };
+    }
+    verify_authenticode_inner(path, None)
+}
+
+pub fn verify_authenticode_file_handle(path: &Path, file: &std::fs::File) -> AuthenticodeStatus {
+    let Ok(meta) = file.metadata() else {
+        return AuthenticodeStatus::Invalid {
+            code: 0x8007_0006,
+            reason: "invalid_file_handle".to_owned(),
+        };
+    };
+    if !meta.is_file() {
+        return AuthenticodeStatus::Invalid {
+            code: 0x8007_0002,
+            reason: "handle_not_regular_file".to_owned(),
+        };
+    }
+    verify_authenticode_inner(path, Some(HANDLE(file.as_raw_handle())))
+}
+
+fn verify_authenticode_inner(path: &Path, raw_handle: Option<HANDLE>) -> AuthenticodeStatus {
+    let wide = encode_wide_nul(path);
+    let mut action_id = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    let mut file_info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: raw_handle.unwrap_or_default(),
+        pgKnownSubject: null_mut(),
+    };
+    let mut wvt_data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &mut file_info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_DISABLE_MD2_MD4,
+        dwUIContext: WTD_UICONTEXT_EXECUTE,
+        ..Default::default()
+    };
+
+    let invalid_hwnd = HWND(-1isize as *mut c_void);
+    let status = {
+        let mut guard = WinTrustStateGuard {
+            hwnd: invalid_hwnd,
+            action_id: &mut action_id,
+            data: &mut wvt_data,
+            verified: false,
+        };
+
+        let rc = unsafe {
+            WinVerifyTrust(
+                guard.hwnd,
+                guard.action_id,
+                (guard.data as *mut WINTRUST_DATA).cast(),
+            )
+        };
+        guard.verified = true;
+        rc
+    };
+
+    if status == 0 {
+        return match extract_embedded_signer_subject(&wide) {
+            Some(signer_subject) => AuthenticodeStatus::Valid { signer_subject },
+            None => AuthenticodeStatus::Invalid {
+                code: 0,
+                reason: "missing_signer_subject".to_owned(),
+            },
+        };
+    }
+
+    if status == TRUST_E_NOSIGNATURE.0 {
+        return AuthenticodeStatus::Unsigned;
+    }
+    if status == TRUST_E_SUBJECT_FORM_UNKNOWN.0 {
+        return AuthenticodeStatus::UnknownFormat;
+    }
+
+    let code = status as u32;
+    let reason = if status == TRUST_E_BAD_DIGEST.0 {
+        format!("bad_digest({code:#010X})")
+    } else if status == CERT_E_UNTRUSTEDROOT.0 {
+        format!("untrusted_root({code:#010X})")
+    } else if status == TRUST_E_EXPLICIT_DISTRUST.0 {
+        format!("explicit_distrust({code:#010X})")
+    } else {
+        format!("wintrust_{code:#010X}")
+    };
+    AuthenticodeStatus::Invalid { code, reason }
+}
+
+pub fn evaluate_installer_signature_policy(
+    self_sig: &AuthenticodeStatus,
+    installer_sig: &AuthenticodeStatus,
+) -> Result<(), String> {
+    if let AuthenticodeStatus::Invalid { reason, .. } = installer_sig {
+        return Err(format!("installer signature is invalid: {reason}"));
+    }
+    if let AuthenticodeStatus::Invalid { reason, .. } = self_sig {
+        return Err(format!("running executable signature is invalid: {reason}"));
+    }
+    if matches!(installer_sig, AuthenticodeStatus::UnknownFormat) {
+        return Err("downloaded installer is not a valid Windows executable format".to_owned());
+    }
+
+    match self_sig {
+        AuthenticodeStatus::Valid {
+            signer_subject: self_sub,
+        } => {
+            let self_trimmed = self_sub.trim();
+            if self_trimmed.is_empty() {
+                return Err("running executable has an empty signer subject".to_owned());
+            }
+            match installer_sig {
+                AuthenticodeStatus::Valid {
+                    signer_subject: inst_sub,
+                } => {
+                    let inst_trimmed = inst_sub.trim();
+                    if inst_trimmed.is_empty() {
+                        return Err("installer signature has an empty signer subject".to_owned());
+                    }
+                    if !self_trimmed.eq_ignore_ascii_case(inst_trimmed) {
+                        return Err(format!(
+                            "installer publisher mismatch: expected '{self_trimmed}', got '{inst_trimmed}'"
+                        ));
+                    }
+                    Ok(())
+                }
+                AuthenticodeStatus::Unsigned => Err(
+                    "refusing unsigned installer upgrade while running a signed build".to_owned(),
+                ),
+                AuthenticodeStatus::UnknownFormat | AuthenticodeStatus::Invalid { .. } => {
+                    unreachable!("handled above")
+                }
+            }
+        }
+        AuthenticodeStatus::Unsigned => match installer_sig {
+            AuthenticodeStatus::Unsigned => Ok(()),
+            AuthenticodeStatus::Valid { signer_subject } => {
+                if signer_subject.trim().is_empty() {
+                    Err("installer signature has an empty signer subject".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            AuthenticodeStatus::UnknownFormat | AuthenticodeStatus::Invalid { .. } => {
+                unreachable!("handled above")
+            }
+        },
+        AuthenticodeStatus::UnknownFormat => {
+            Err("running executable is not a valid Windows executable format".to_owned())
+        }
+        AuthenticodeStatus::Invalid { .. } => unreachable!("handled above"),
+    }
+}
+
+pub fn verify_installer_against_current_exe(
+    installer_path: &Path,
+) -> Result<AuthenticodeStatus, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current exe for Authenticode check: {e}"))?;
+    let self_sig = verify_authenticode_signature(&current_exe);
+    let installer_sig = verify_authenticode_signature(installer_path);
+    evaluate_installer_signature_policy(&self_sig, &installer_sig)?;
+    Ok(installer_sig)
+}
+
+pub fn verify_installer_handle_against_current_exe(
+    installer_path: &Path,
+    installer_handle: &std::fs::File,
+) -> Result<AuthenticodeStatus, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current exe for Authenticode check: {e}"))?;
+    let self_handle = kt_core::atomic_io::open_file_no_follow_locked_read(&current_exe)
+        .map_err(|e| format!("failed to lock current exe for Authenticode check: {e}"))?;
+    let self_sig = verify_authenticode_file_handle(&current_exe, &self_handle);
+    let installer_sig = verify_authenticode_file_handle(installer_path, installer_handle);
+    evaluate_installer_signature_policy(&self_sig, &installer_sig)?;
+    Ok(installer_sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "gh_win32_auth_{}_{}_{name}",
+            std::process::id(),
+            seq
+        ))
+    }
+
+    #[test]
+    fn policy_enforces_all_signed_unsigned_downgrade_foreign_and_invalid_cases() {
+        let signed_a = AuthenticodeStatus::Valid {
+            signer_subject: "CN=SignPath OSS, O=Genshin-Helper".to_owned(),
+        };
+        let signed_a_case = AuthenticodeStatus::Valid {
+            signer_subject: "cn=signpath oss, o=genshin-helper".to_owned(),
+        };
+        let signed_b = AuthenticodeStatus::Valid {
+            signer_subject: "CN=Foreign Publisher".to_owned(),
+        };
+        let signed_empty = AuthenticodeStatus::Valid {
+            signer_subject: "   ".to_owned(),
+        };
+        let unsigned = AuthenticodeStatus::Unsigned;
+        let unknown = AuthenticodeStatus::UnknownFormat;
+        let invalid = AuthenticodeStatus::Invalid {
+            code: 0x8009_6010,
+            reason: "bad_digest".to_owned(),
+        };
+
+        assert!(evaluate_installer_signature_policy(&signed_a, &signed_a).is_ok());
+        assert!(evaluate_installer_signature_policy(&signed_a, &signed_a_case).is_ok());
+        assert!(evaluate_installer_signature_policy(&signed_a, &signed_b).is_err());
+        assert!(evaluate_installer_signature_policy(&signed_a, &unsigned).is_err());
+        assert!(evaluate_installer_signature_policy(&signed_a, &signed_empty).is_err());
+        assert!(evaluate_installer_signature_policy(&unsigned, &unsigned).is_ok());
+        assert!(evaluate_installer_signature_policy(&unsigned, &signed_a).is_ok());
+        assert!(evaluate_installer_signature_policy(&unsigned, &unknown).is_err());
+        assert!(evaluate_installer_signature_policy(&unknown, &unsigned).is_err());
+        assert!(evaluate_installer_signature_policy(&unsigned, &invalid).is_err());
+        assert!(evaluate_installer_signature_policy(&invalid, &unsigned).is_err());
+    }
+
+    #[test]
+    fn live_verify_authenticode_handles_unsigned_current_exe_non_pe_and_missing_file() {
+        let current = std::env::current_exe().expect("current test exe");
+        assert_eq!(verify_authenticode_signature(&current), AuthenticodeStatus::Unsigned);
+        let locked_current =
+            kt_core::atomic_io::open_file_no_follow_locked_read(&current).expect("lock current exe");
+        assert_eq!(
+            verify_authenticode_file_handle(&current, &locked_current),
+            AuthenticodeStatus::Unsigned
+        );
+        assert_eq!(
+            verify_installer_handle_against_current_exe(&current, &locked_current),
+            Ok(AuthenticodeStatus::Unsigned)
+        );
+
+        let non_pe = temp_path("not_pe.txt");
+        std::fs::write(&non_pe, b"hello plain text not an executable").expect("write non-pe");
+        assert_eq!(
+            verify_authenticode_signature(&non_pe),
+            AuthenticodeStatus::UnknownFormat
+        );
+        let _ = std::fs::remove_file(&non_pe);
+
+        let missing = temp_path("does_not_exist.exe");
+        assert!(matches!(
+            verify_authenticode_signature(&missing),
+            AuthenticodeStatus::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn live_verify_authenticode_validates_embedded_signed_binary_and_rejects_tamper() {
+        let candidates = [
+            Path::new(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            Path::new(r"C:\Windows\explorer.exe"),
+        ];
+        let mut verified_src = None;
+        for cand in candidates {
+            if cand.is_file()
+                && let AuthenticodeStatus::Valid { signer_subject } =
+                    verify_authenticode_signature(cand)
+            {
+                assert!(!signer_subject.is_empty());
+                verified_src = Some((cand.to_path_buf(), signer_subject));
+                break;
+            }
+        }
+        let Some((src_exe, _subject)) = verified_src else {
+            return;
+        };
+
+        let copy_path = temp_path("signed_copy.exe");
+        let mut bytes = std::fs::read(&src_exe).expect("read signed exe");
+        std::fs::write(&copy_path, &bytes).expect("write clean copy");
+        assert!(matches!(
+            verify_authenticode_signature(&copy_path),
+            AuthenticodeStatus::Valid { .. }
+        ));
+
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&copy_path, &bytes).expect("write tampered copy");
+        assert!(
+            matches!(
+                verify_authenticode_signature(&copy_path),
+                AuthenticodeStatus::Invalid { .. }
+            ),
+            "tampered copy of signed executable must fail WinVerifyTrust"
+        );
+        let _ = std::fs::remove_file(&copy_path);
+    }
+}
