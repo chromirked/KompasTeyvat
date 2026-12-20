@@ -13,7 +13,7 @@ KompasTeyvat shows **HoYoLAB Interactive Map** pins on the Genshin Impact map an
 ## Getting started
 
 1. Extract the entire ZIP to a writable folder. Keep `KompasTeyvat.exe` and `WebView2Loader.dll` together.
-2. Run `KompasTeyvat.exe` and wait for the initial map download. The app may request administrator privileges. Launch it with `--no-elevate` to skip that request.
+2. Run `KompasTeyvat.exe` and select **Yes** in the Windows administrator prompt. If you select **No**, the app shows instructions and exits. To try again, right-click the EXE and choose **Run as administrator**. Wait for the initial map download.
 3. Choose **Profile → Local** to play without linking an account. Open **Exploration** and select a map and pin categories.
 4. Open Genshin Impact and press `M`. To plan a route, open **Farming**, choose a character and materials, then activate the route.
 
@@ -45,20 +45,26 @@ By default, preferences, progress and synced profile data are stored in `%LOCALA
 - **Exploration** lets you filter pins by map and category. Click a tile to toggle visibility. Click the star or right-click to save a favorite for that map.
 - **Map and minimap** follow panning and zooming, with optional fading during fast drags. The minimap supports both North-Up and Follow View.
 - **Farming** uses the character and ascension material catalog from `gi.yatta.moe`. Select local specialties, mob drops or world bosses.
-- **Guide Cards** show location tips and photos from HoYoLAB.
+- **Guide Cards** show HoYoLAB instructions below the location photo. If the selected language has no text, the card checks the other language and labels the result **EN** or **ID**. Some pins only have a photo.
 - **Progress** counts collected pins by category. Account mode combines local and synced marks.
 - **Settings** lets you switch the interface and catalog between English and Indonesian.
 - **Tracking status** shows coordinates and floor information when you hover over the status in the top bar.
 
 ## Keyboard and mouse shortcuts
 
+The map and minimap highlight one nearby, unmarked collectible from your enabled Oculus categories. This includes Crimson Agate, Lumenspar, Plume of Purifying Light and Spirit Carp. The ring moves to the next eligible pin after you mark one.
+
+- **Solid purple ring (up to 65 m)** — `Alt + F` marks this pin and `Alt + H` opens its guide.
+- **Dashed purple ring (over 65 m, up to 120 m)** — `Alt + H` opens its guide. Move closer to mark it. Pressing `Alt + F` now can mark a different nearby pin.
+- Each shortcut falls back to other enabled pins when no collectible is in its range.
+
 | Shortcut | Action |
 | --- | --- |
 | `Alt + M` | Toggle pins on the full map |
 | <kbd>Alt</kbd> + <kbd>&#96;</kbd> | Toggle minimap pins |
-| `Alt + H` | Open or close the nearest pin's Guide Card |
+| `Alt + H` | Open the target's Guide Card within 120 m or close the current card |
 | `Alt + N` | Show the next tip or photo |
-| `Alt + F` | Mark the nearest pin within 65 m |
+| `Alt + F` | Mark the target within 65 m |
 | `Alt + T` | Undo the last mark |
 | `Shift + Left click` | Open the Guide Card under the cursor on the full map |
 | `Shift + Right click` | Mark the pin under the cursor on the full map |

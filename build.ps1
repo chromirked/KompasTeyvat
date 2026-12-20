@@ -29,6 +29,8 @@ try {
         }
         cargo test --workspace --lib --exclude kt-win32 -- --test-threads=3
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test -p kt-app --bin KompasTeyvat
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p kt-win32 --lib -- --test-threads=1
     } elseif ($Dev) {
         cargo build -p kt-app
@@ -45,7 +47,11 @@ try {
         Install-KompasBinary (Join-Path $PSScriptRoot "rust\target\$profile\KompasTeyvat.exe") (Join-Path $distDir "KompasTeyvat.exe")
         $wvDll = Get-ChildItem -Recurse -Path "$env:USERPROFILE\.cargo\registry\src" -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
         if ($wvDll) {
-            Copy-Item -Force $wvDll.FullName (Join-Path $distDir "WebView2Loader.dll")
+            $loader = Join-Path $distDir "WebView2Loader.dll"
+            if (!(Test-Path -LiteralPath $loader) -or
+                (Get-FileHash -LiteralPath $loader).Hash -ne (Get-FileHash -LiteralPath $wvDll.FullName).Hash) {
+                Copy-Item -Force -LiteralPath $wvDll.FullName -Destination $loader
+            }
         }
         Write-Host "`nBuild ($profile) selesai: dist\KompasTeyvat.exe" -ForegroundColor Green
     }

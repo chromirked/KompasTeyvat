@@ -13,7 +13,7 @@ KompasTeyvat menampilkan pin **HoYoLAB Interactive Map** di peta dan minimap Gen
 ## Mulai menggunakan KompasTeyvat
 
 1. Ekstrak seluruh ZIP ke folder yang bisa kamu tulis. Biarkan `KompasTeyvat.exe` dan `WebView2Loader.dll` berdampingan.
-2. Jalankan `KompasTeyvat.exe`. Aplikasi dapat meminta izin administrator. Opsi `--no-elevate` menjalankannya tanpa permintaan tersebut. Tunggu unduhan awal data peta selesai.
+2. Jalankan `KompasTeyvat.exe` dan pilih **Ya** saat Windows meminta izin administrator. Kalau kamu memilih **Tidak**, aplikasi menampilkan petunjuk lalu berhenti. Untuk mencoba lagi, klik kanan EXE dan pilih **Run as administrator**. Tunggu unduhan awal data peta selesai.
 3. Pilih **Local** di **Profile** jika ingin bermain tanpa menghubungkan akun. Di **Exploration**, pilih peta dan kategori pin.
 4. Buka Genshin Impact dan tekan `M`. Untuk rute karakter, buka **Farming**, pilih karakter dan material, lalu aktifkan rute.
 
@@ -46,7 +46,7 @@ Secara default, `%LOCALAPPDATA%\KompasTeyvat\cache\overlay_state\progress.json` 
 - **Peta (`M`)** mengikuti pergeseran dan perubahan skala peta. Pin memudar saat peta digeser cepat.
 - **Minimap In-Game Langsung** — ikon tampil di dalam lingkaran minimap kiri atas (mendukung mode *North-Up* maupun *Follow View*).
 - **Farming Karakter (Auto-Update)** — memuat katalog karakter & material *ascension* dari `gi.yatta.moe` dengan pilihan granular (*Local Specialty*, *Mob Drop*, *World Boss*).
-- **HoYoLAB Guide Card** — tekan `Alt + H` (open-world) atau `Shift + Klik Kiri` (di Map `M`) untuk melihat tips & foto panduan HoYoLAB, serta `Alt + N` untuk mengganti tip berikutnya.
+- **HoYoLAB Guide Card** menampilkan petunjuk di bawah foto lokasi. Jika teks dalam bahasa pilihanmu kosong, kartu akan mencari petunjuk dalam bahasa lain dan menandainya dengan **EN** atau **ID**. Beberapa pin hanya punya foto. Tekan `Alt + H` saat menjelajah atau `Shift + Klik Kiri` di peta untuk membuka kartu, lalu `Alt + N` untuk melihat tip berikutnya.
 - **Bahasa Katalog `EN | ID`** — ubah bahasa tampilan dan nama pin melalui **Settings / Pengaturan**.
 - **Eksplorasi** — pilih peta dan kategori, lalu klik kartu untuk menampilkan atau menyembunyikan pin. Klik bintang atau klik kanan untuk menambah favorit per peta.
 - **Progres** — lihat jumlah pin terkumpul per kategori. Mode Akun menghitung gabungan pin lokal dan HoYoLAB. Pindah mode melalui **Profil**.
@@ -54,13 +54,19 @@ Secara default, `%LOCALAPPDATA%\KompasTeyvat\cache\overlay_state\progress.json` 
 
 ## Hotkey
 
+Peta dan minimap menyorot satu collectible terdekat yang belum ditandai dari kategori Oculus yang kamu aktifkan. Ini termasuk Crimson Agate, Lumenspar, Plume of Purifying Light, dan Spirit Carp. Setelah kamu menandai pin, lingkaran berpindah ke target berikutnya.
+
+- **Ungu penuh (hingga 65 m)** — `Alt + F` menandai pin ini dan `Alt + H` membuka panduannya.
+- **Ungu putus-putus (lebih dari 65 m hingga 120 m)** — `Alt + H` membuka panduannya. Dekati pin dulu untuk menandainya. Kalau kamu menekan `Alt + F` sekarang, pin lain yang lebih dekat bisa ikut tertandai.
+- Jika tidak ada collectible dalam jangkauan sebuah hotkey, hotkey itu kembali memilih pin aktif lain.
+
 | Hotkey | Fungsi |
 | :--- | :--- |
 | `Alt + M` | Tampilkan atau sembunyikan pin di peta (`M`) |
 | <kbd>Alt</kbd> + <kbd>&#96;</kbd> | Tampilkan atau sembunyikan pin minimap |
-| `Alt + H` | Buka / tutup Guide Card HoYoLAB pin terdekat |
+| `Alt + H` | Buka panduan target dalam radius 120 m atau tutup kartu yang sedang terbuka |
 | `Alt + N` | Ganti tip / foto panduan berikutnya |
-| `Alt + F` | Tandai (*mark*) pin terdekat dalam radius 65m |
+| `Alt + F` | Tandai target dalam radius 65 m |
 | `Alt + T` | Undo tanda pin terakhir |
 | `Shift + Klik Kiri` | Buka Guide Card pin di bawah kursor (Map `M`) |
 | `Shift + Klik Kanan` | Tandai (*mark*) pin di bawah kursor (Map `M`) |

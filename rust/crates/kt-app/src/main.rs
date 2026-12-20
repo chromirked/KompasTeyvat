@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use kt_app::app_core::AppCore;
+use kt_app::progress::{CatalogLang, ProgressStore};
 use kt_app::tracking::{GAME_WINDOW_TITLES, spawn_tracking_thread};
 use kt_app::ui::KompasAppUi;
 use kt_app::webview_bridge::start_webview_bridge;
@@ -15,6 +16,8 @@ use kt_win32::runtime::SingleInstanceMutex;
 use kt_win32::tray::{SystemTrayApp, TrayCallbacks, TrayState};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW};
+use windows::core::w;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/app_icon.png");
 
@@ -30,8 +33,44 @@ fn load_viewport_icon() -> Option<egui::IconData> {
 
 use eframe::egui;
 
+fn show_admin_required() {
+    let path = AppPaths::resolve().cache_dir.join("overlay_state/progress.json");
+    let message = match ProgressStore::load(path).prefs.catalog_lang {
+        CatalogLang::Id => w!("KompasTeyvat memerlukan izin administrator.\n\nKlik kanan KompasTeyvat.exe, pilih “Run as administrator” (Jalankan sebagai administrator), lalu pilih Ya di jendela Windows."),
+        CatalogLang::En => w!("KompasTeyvat requires administrator privileges.\n\nRight-click KompasTeyvat.exe, choose “Run as administrator”, then select Yes in the Windows prompt."),
+    };
+    unsafe {
+        let _ = MessageBoxW(None, message, w!("KompasTeyvat"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
+}
+
+fn can_start(
+    elevated: bool,
+    args: &[String],
+    relaunch: impl FnOnce() -> bool,
+    warn: impl FnOnce(),
+) -> bool {
+    if elevated {
+        return true;
+    }
+    // Never continue in the original process, even if Windows rejected the request.
+    let skip_prompt = args.iter().any(|a| matches!(a.as_str(), "--no-elevate" | "--hoyolab-login"));
+    if skip_prompt || !relaunch() {
+        warn();
+    }
+    false
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if !can_start(
+        is_process_elevated(),
+        &args,
+        || relaunch_current_exe_elevated(&["--no-elevate"]),
+        show_admin_required,
+    ) {
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--hoyolab-login") {
         let map_id = args
             .get(pos + 1)
@@ -39,10 +78,6 @@ fn main() {
             .unwrap_or(2);
         let silent = args.iter().any(|a| a == "--silent");
         kt_app::webview_bridge::run_hoyolab_login_subprocess(map_id, silent);
-        return;
-    }
-    let no_elevate = args.iter().any(|a| a == "--no-elevate");
-    if !no_elevate && !is_process_elevated() && relaunch_current_exe_elevated(&[]) {
         return;
     }
 
@@ -254,12 +289,28 @@ fn main() {
     let _ = track_handle.join();
     drop(_instance_guard);
     if core.restart_requested.load(Ordering::Acquire) && let Some(exe) = executable {
-        let mut cmd = std::process::Command::new(exe);
-        if no_elevate {
-            cmd.arg("--no-elevate");
-        }
-        if let Err(err) = cmd.spawn() {
+        if let Err(err) = std::process::Command::new(exe).spawn() {
             tracing::error!("Restart failed: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_elevated_process_can_start() {
+        for arg in ["", "--minimized", "--no-elevate", "--hoyolab-login"] {
+            let args = vec![arg.to_owned()];
+            assert!(can_start(true, &args, || panic!("unexpected UAC"), || panic!("unexpected warning")));
+            for accepted in [false, true] {
+                let mut requested = false;
+                let mut warned = false;
+                assert!(!can_start(false, &args, || { requested = true; accepted }, || warned = true));
+                assert_eq!(requested, matches!(arg, "" | "--minimized"));
+                assert_eq!(warned, !requested || !accepted);
+            }
         }
     }
 }

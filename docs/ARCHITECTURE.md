@@ -3,7 +3,7 @@
 ## 1. Process & thread model
 
 ```
-KompasTeyvat.exe (elevated via auto-UAC unless --no-elevate)
+KompasTeyvat.exe (administrator token required, denied elevation shows instructions and exits)
 │
 ├─ main thread ........ eframe/egui UI (kt-app/ui.rs). Repaints only when visible (60 ms when decoding textures, else 550 ms). Hidden-to-tray = no repaint loop.
 ├─ kt-cv-track ........ tracking loop (kt-app/tracking.rs), ~16 ms frame budget

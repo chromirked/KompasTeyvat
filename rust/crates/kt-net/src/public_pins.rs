@@ -375,11 +375,7 @@ pub fn parse_pin_guide_response(
             .unwrap_or("HoYoLAB Map");
         if !text.is_empty() || img.is_some() {
             tips.push(PinGuideTip {
-                text: if text.is_empty() {
-                    "Lihat foto panduan lokasi dari HoYoLAB.".to_owned()
-                } else {
-                    text
-                },
+                text,
                 image_url: img,
                 image_png: None,
                 author: editor.to_owned(),
@@ -422,13 +418,11 @@ pub fn parse_pin_guide_response(
         }
     }
 
-    if tips.is_empty() {
-        tips.push(PinGuideTip {
-            text: "Pin ini tidak memiliki catatan panduan tambahan di HoYoLAB.".to_owned(),
-            image_url: None,
-            image_png: None,
-            author: "HoYoLAB Map".to_owned(),
-        });
+    // Keep the main photo and show the first available note on the same card.
+    if tips.len() > 1 && tips[0].text.is_empty() {
+        let note = tips.remove(1);
+        tips[0].text = note.text;
+        tips[0].author = note.author;
     }
 
     PinGuideInfo {
@@ -463,6 +457,49 @@ fn fetch_downscaled_guide_png(client: &reqwest::blocking::Client, url: &str) -> 
     Some(Arc::new(out.into_inner()))
 }
 
+fn complete_guide(
+    info: &mut PinGuideInfo,
+    lang: &str,
+    fallback: impl FnOnce(&str) -> Option<PinGuideInfo>,
+) {
+    if info.tips.first().is_some_and(|tip| !tip.text.is_empty()) {
+        return;
+    }
+    let (other, label) = if lang == "id-id" { ("en-us", "EN") } else { ("id-id", "ID") };
+    if let Some(mut alt) = fallback(other)
+        && let Some(first) = alt.tips.first_mut()
+    {
+        if first.image_url.is_none() {
+            first.image_url = info.tips.first().and_then(|tip| tip.image_url.clone());
+        }
+        if !first.text.is_empty() {
+            for tip in &mut alt.tips {
+                tip.author.push_str(&format!(" · {label}"));
+            }
+            info.tips = alt.tips;
+            return;
+        }
+        if info.tips.is_empty() {
+            info.tips = alt.tips;
+        }
+    }
+    let message = if lang == "id-id" {
+        "Teks panduan HoYoLAB belum tersedia untuk pin ini."
+    } else {
+        "No HoYoLAB guide text available for this pin."
+    };
+    if let Some(first) = info.tips.first_mut() {
+        first.text = message.into();
+    } else {
+        info.tips.push(PinGuideTip {
+            text: message.into(),
+            image_url: None,
+            image_png: None,
+            author: "HoYoLAB Map".into(),
+        });
+    }
+}
+
 pub fn fetch_pin_guide(
     map_id: i32,
     pin_id: &str,
@@ -476,19 +513,23 @@ pub fn fetch_pin_guide(
         .build()
         .map_err(|e| CoreError::Sync(e.to_string()))?;
 
-    let url = format!(
-        "{HOYOLAB_PUBLIC_API}/v1/map/point/info?map_id={map_id}&point_id={pin_id}&app_sn=ys_obc&lang={norm_lang}"
-    );
-    let val: Value = client
-        .get(&url)
-        .header("Origin", "https://act.hoyolab.com")
-        .header("Referer", "https://act.hoyolab.com/")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .and_then(|r| r.json())
-        .map_err(|e| CoreError::Sync(format!("point/info failed: {e}")))?;
-
-    let mut info = parse_pin_guide_response(map_id, pin_id, fallback_title, &val);
+    let request = |locale: &str, timeout: u64| -> CoreResult<PinGuideInfo> {
+        let url = format!(
+            "{HOYOLAB_PUBLIC_API}/v1/map/point/info?map_id={map_id}&point_id={pin_id}&app_sn=ys_obc&lang={locale}"
+        );
+        let val: Value = client
+            .get(url)
+            .timeout(Duration::from_secs(timeout))
+            .header("Origin", "https://act.hoyolab.com")
+            .header("Referer", "https://act.hoyolab.com/")
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| CoreError::Sync(format!("point/info failed: {e}")))?;
+        Ok(parse_pin_guide_response(map_id, pin_id, fallback_title, &val))
+    };
+    let mut info = request(norm_lang, 8)?;
+    complete_guide(&mut info, norm_lang, |other| request(other, 3).ok());
     if let Some(first) = info.tips.first_mut()
         && let Some(ref img_url) = first.image_url
     {
@@ -753,6 +794,49 @@ mod tests {
         assert!(!bundle.pins[0].is_underground);
         assert!(bundle.pins[1].is_underground);
         assert_eq!(bundle.pins[1].floor_id.as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn guide_uses_local_notes_before_requesting_another_language() {
+        let data = json!({"data": {
+            "info": {"content":"<p>&nbsp;</p>", "img":"https://example.org/photo.png"},
+            "content_list":[{"content":"<b>Behind the wall</b>"},{"content":"Use the ladder"}]
+        }});
+        let mut guide = parse_pin_guide_response(2, "1", "Chest", &data);
+        complete_guide(&mut guide, "en-us", |_| panic!("unexpected fallback"));
+        assert_eq!(guide.tips[0].text, "Behind the wall");
+        assert_eq!(guide.tips[0].image_url.as_deref(), Some("https://example.org/photo.png"));
+        assert_eq!(guide.tips[1].text, "Use the ladder");
+    }
+
+    #[test]
+    fn guide_fallback_keeps_photo_even_if_translation_is_missing() {
+        let data = json!({"data":{"info":{"img":"https://example.org/photo.png"}}});
+        for lang in ["id-id", "en-us"] {
+            let mut guide = parse_pin_guide_response(2, "1", "Chest", &data);
+            complete_guide(&mut guide, lang, |other| {
+                assert_ne!(lang, other);
+                let note = json!({"data":{"info":{"content":"Climb up"}}});
+                Some(parse_pin_guide_response(2, "1", "Chest", &note))
+            });
+            assert_eq!(guide.tips[0].text, "Climb up");
+            assert_eq!(guide.tips[0].image_url.as_deref(), Some("https://example.org/photo.png"));
+            let mut guide = parse_pin_guide_response(2, "1", "Chest", &data);
+            complete_guide(&mut guide, lang, |_| None);
+            assert!(guide.tips[0].image_url.is_some());
+            assert!(!guide.tips[0].text.is_empty());
+        }
+    }
+
+    #[test]
+    fn guide_without_text_in_either_language_keeps_the_original_image() {
+        let data = json!({"data":{"info":{"img":"https://example.org/photo.png"}}});
+        let mut guide = parse_pin_guide_response(2, "1", "Chest", &data);
+        complete_guide(&mut guide, "id-id", |_| {
+            Some(parse_pin_guide_response(2, "1", "Chest", &Value::Null))
+        });
+        assert_eq!(guide.tips[0].image_url.as_deref(), Some("https://example.org/photo.png"));
+        assert!(guide.tips[0].text.contains("belum tersedia"));
     }
 
     #[test]

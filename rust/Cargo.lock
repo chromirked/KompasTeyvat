@@ -2112,7 +2112,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kt-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ed25519-dalek",
  "eframe",
@@ -2140,7 +2140,7 @@ dependencies = [
 
 [[package]]
 name = "kt-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "md-5",
  "serde",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "kt-cv"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "image",
  "kt-core",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "kt-hud"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cosmic-text",
  "image",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "kt-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "image",
@@ -2194,7 +2194,7 @@ dependencies = [
 
 [[package]]
 name = "kt-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "kt-core",
  "serde",

@@ -215,6 +215,7 @@ pub struct RadarPin {
     pub icon_url: Option<Arc<str>>,
     pub floor_id: Option<String>,
     pub marked: bool,
+    pub is_oculus: bool,
     pub is_underground: bool,
     pub icon_sign: i32,
     pub z_level: i32,
@@ -259,6 +260,7 @@ pub struct DirectMinimapSpec {
     pub cal_dy_px: i32,
     pub icon_scale: f32,
     pub hide_off_floor: bool,
+    pub oculus: Option<(usize, OculusRing)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1392,6 +1394,7 @@ impl RadarUiState {
                 scene.floor_id.hash(&mut h);
                 (Arc::as_ptr(&scene.pins) as usize).hash(&mut h);
                 scene.pins.len().hash(&mut h);
+                spec.oculus.hash(&mut h);
                 let route_ptr = if scene.route_legs.is_empty() {
                     0
                 } else {
@@ -1702,8 +1705,8 @@ impl RadarUiState {
         let cull_r = clip_r + 22.0 * pin_base_scale;
         let cull_r2 = cull_r * cull_r;
 
-        let mut visible_pins: Vec<(&RadarPin, f32, f32, bool, bool)> = Vec::new();
-        for pin in scene.pins.iter() {
+        let mut visible_pins: Vec<(&RadarPin, f32, f32, bool, bool, Option<OculusRing>)> = Vec::new();
+        for (idx, pin) in scene.pins.iter().enumerate() {
             if pin.marked || scene.excluded_ids.contains(&pin.id) {
                 continue;
             }
@@ -1727,13 +1730,14 @@ impl RadarUiState {
             if dx * dx + dy * dy > cull_r2 {
                 continue;
             }
-            visible_pins.push((pin, sx, sy, same_floor, is_target));
+            let ring = spec.oculus.filter(|(i, _)| *i == idx).map(|(_, ring)| ring);
+            visible_pins.push((pin, sx, sy, same_floor, is_target, ring));
         }
-        visible_pins.sort_by_key(|(_, _, _, same_floor, is_target)| {
-            (*is_target as u8) * 2 + (*same_floor as u8)
+        visible_pins.sort_by_key(|(_, _, _, same_floor, is_target, ring)| {
+            (ring.is_some() as u8) * 4 + (*is_target as u8) * 2 + (*same_floor as u8)
         });
 
-        for (pin, sx, sy, same_floor, is_target) in visible_pins {
+        for (pin, sx, sy, same_floor, is_target, ring) in visible_pins {
             let is_user_locked = is_target && scene.target.as_ref().is_some_and(|t| t.is_locked);
             let is_route_stop = is_target && scene.target.as_ref().is_some_and(|t| t.is_route_stop);
             let icon_pm = self.resolve_pin_icon(
@@ -1774,6 +1778,9 @@ impl RadarUiState {
                 opacity,
                 mask_ref,
             );
+            if let Some(ring) = ring {
+                draw_oculus_ring(&mut pm, sx, sy, scale, ring, 1.0, mask_ref);
+            }
         }
 
         self.pixmap = Some(pm);
@@ -3455,7 +3462,7 @@ impl HeadlessRadarRenderer {
     }
 }
 
-fn is_pin_same_floor(pin: &RadarPin, player_ug: bool, player_fid: Option<&str>) -> bool {
+pub fn is_pin_same_floor(pin: &RadarPin, player_ug: bool, player_fid: Option<&str>) -> bool {
     if !player_ug && !pin.is_underground {
         return true;
     }
@@ -3873,6 +3880,36 @@ pub(crate) fn draw_hoyolab_marker(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OculusRing {
+    MarkAndGuide,
+    GuideOnly,
+}
+
+pub(crate) fn draw_oculus_ring(
+    pm: &mut Pixmap, x: f32, y: f32, scale: f32, ring: OculusRing, opacity: f32, mask: Option<&Mask>,
+) {
+    let radius = (20.5 * scale).max(7.0);
+    let Some(circle) = PathBuilder::from_circle(x, y - 19.85 * scale, radius) else { return };
+    let unit = scale.clamp(0.78, 1.5);
+    let mut stroke = Stroke::default();
+    if ring == OculusRing::GuideOnly {
+        let step = std::f32::consts::TAU * radius / 10.0;
+        stroke.dash = tiny_skia::StrokeDash::new(vec![step * 0.6, step * 0.4], 0.0);
+    }
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    for (width, [r, g, b, a]) in [
+        (8.0, [154, 86, 255, 75]),
+        (4.6, [26, 9, 48, 235]),
+        (2.4, [207, 154, 255, 255]),
+    ] {
+        paint.set_color_rgba8(r, g, b, (a as f32 * opacity).round() as u8);
+        stroke.width = width * unit;
+        pm.stroke_path(&circle, &paint, &stroke, Transform::identity(), mask);
+    }
+}
+
 pub(crate) fn draw_target_beacon_ring(
     pm: &mut Pixmap,
     cx: f32,
@@ -4189,6 +4226,7 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
             icon_url: icon_url.map(Arc::from),
             floor_id,
             marked,
+            is_oculus: false,
             is_underground,
             icon_sign,
             z_level,
@@ -4475,6 +4513,7 @@ mod tests {
                 icon_url: None,
                 floor_id: Some("501".to_owned()),
                 marked: false,
+                is_oculus: false,
                 is_underground: true,
                 icon_sign: 1,
                 z_level: 0,
@@ -4603,6 +4642,7 @@ mod tests {
             label_id: 1,
             floor_id: floor_id.map(str::to_owned),
             marked: false,
+            is_oculus: false,
             icon_url: None,
             is_underground,
             icon_sign: if is_underground { 1 } else { 0 },
@@ -4908,6 +4948,7 @@ mod tests {
                 icon_url: None,
                 floor_id: None,
                 marked: false,
+                is_oculus: false,
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
@@ -5121,6 +5162,7 @@ mod tests {
                 icon_url: None,
                 floor_id: None,
                 marked: false,
+                is_oculus: false,
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
@@ -5244,6 +5286,7 @@ mod tests {
                 icon_url: None,
                 floor_id: None,
                 marked: false,
+                is_oculus: false,
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
@@ -5462,6 +5505,7 @@ mod tests {
             icon_url: None,
             floor_id: None,
             marked: false,
+            is_oculus: false,
             is_underground: false,
             icon_sign: 0,
             z_level: 0,
@@ -5550,6 +5594,7 @@ mod tests {
             icon_url: None,
             floor_id: None,
             marked: false,
+            is_oculus: false,
             is_underground: false,
             icon_sign: 0,
             z_level: 0,
@@ -5562,6 +5607,7 @@ mod tests {
             icon_url: None,
             floor_id: None,
             marked: false,
+            is_oculus: false,
             is_underground: false,
             icon_sign: 0,
             z_level: 0,
@@ -5594,6 +5640,7 @@ mod tests {
                 cal_dy_px: 0,
                 icon_scale: 1.0,
                 hide_off_floor: false,
+                oculus: None,
             }),
         };
 
@@ -5612,6 +5659,21 @@ mod tests {
         let head_x = ex.round() as u32;
         let east_alpha = rgba_north[((head_y * w + head_x) * 4 + 3) as usize];
         assert!(east_alpha > 120, "east pin head should render visibly (alpha={east_alpha})");
+
+        let rgba_north = rgba_north.to_vec();
+        let mut highlighted = make_direct(0.0);
+        let mut render_ring = |ring| {
+            highlighted.minimap_overlay.as_mut().unwrap().oculus = Some((0, ring));
+            renderer.render_scene_rgba(&highlighted, 218, 218, 0.0, false).unwrap().2.to_vec()
+        };
+        let solid = render_ring(OculusRing::MarkAndGuide);
+        let dashed = render_ring(OculusRing::GuideOnly);
+        let changed = |img: &[u8]| img.chunks_exact(4).zip(rgba_north.chunks_exact(4))
+            .filter(|(a, b)| a != b).count();
+        assert!(changed(&solid) > 100);
+        assert!(changed(&dashed) > 50);
+        assert!(solid != dashed);
+        assert_eq!(solid[center_idx + 3], 0);
 
         let (rx, ry) = world_to_minimap_px(90.0, 0.0, 0.0, 0.0, 360.0, 90.0, w as f32, h as f32);
         assert!((rx - 109.0).abs() < 1.0);

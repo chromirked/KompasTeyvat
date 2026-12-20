@@ -436,6 +436,7 @@ fn run_tracking(core: Arc<AppCore>) {
                     cal_dy_px: pose.cal_dy_px,
                     icon_scale: prefs.minimap_icon_scale,
                     hide_off_floor: prefs.hide_off_floor,
+                    oculus: None,
                 };
                 core.push_minimap_frame(
                     game_rect,

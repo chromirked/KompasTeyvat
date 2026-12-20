@@ -279,14 +279,7 @@ fn apply_preset(cats: &[PinCategory], preset: &str) -> Vec<i32> {
                     || n.contains("chest")
                     || n.contains("peti")
             }
-            "oculus" => {
-                g.contains("ocul")
-                    || n.contains("oculus")
-                    || n.contains("agate")
-                    || n.contains("lumenspar")
-                    || n.contains("plume")
-                    || n.contains("spirit carp")
-            }
+            "oculus" => crate::app_core::is_oculus_category(&c.name),
             "puzzle" => {
                 n.contains("seelie")
                     || n.contains("challenge")

@@ -14,7 +14,7 @@ use kt_hud::mmap_overlay::{
 };
 use kt_hud::radar_map::{
     DirectMinimapSpec, RadarAssetSource, RadarMapController, RadarPin, RadarRouteLeg, RadarScene,
-    RadarTargetHint,
+    RadarTargetHint, OculusRing, is_pin_same_floor,
 };
 use kt_hud::toast::{HudToastOverlay, ToastKind};
 use kt_net::farming::{
@@ -81,11 +81,65 @@ pub struct LiveTelemetry {
     pub last_action_msg: String,
 }
 
+pub(crate) fn is_oculus_category(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    name.ends_with("oculus")
+        || matches!(name.as_str(), "crimson agate" | "lumenspar" | "plume of purifying light" | "spirit carp")
+}
+
+const MARK_RANGE: f64 = 65.0;
+const GUIDE_RANGE: f64 = 120.0;
+
+#[derive(Clone, Copy, PartialEq)]
+struct PlayerPosition {
+    x: f64,
+    y: f64,
+    underground: bool,
+    floor: Option<i32>,
+}
+
+impl PlayerPosition {
+    fn from_live(t: &LiveTelemetry) -> Option<Self> {
+        Some(Self { x: t.world_x?, y: t.world_y?, underground: t.is_underground, floor: t.floor_id })
+    }
+
+    // Prefer a collectible reachable by both shortcuts, then one in guide range.
+    // Ordinary pins participate only as a fallback for the requested shortcut.
+    fn nearest(self, pins: &[RadarPin], hide_off_floor: bool, range: f64, only_oculus: bool) -> Option<(usize, f64)> {
+        let floor = self.floor.map(|id| id.to_string());
+        pins.iter().enumerate()
+            .filter(|(_, p)| !p.marked && (!only_oculus || p.is_oculus))
+            .filter_map(|(i, p)| {
+                let dx = p.lng - self.x;
+                let dy = p.lat - self.y;
+                if dx.abs() > range || dy.abs() > range {
+                    return None;
+                }
+                let d = dx.hypot(dy);
+                if !(d <= range) || (hide_off_floor && !is_pin_same_floor(p, self.underground, floor.as_deref())) {
+                    return None;
+                }
+                let priority = if !p.is_oculus { 2 } else if d <= MARK_RANGE { 0 } else { 1 };
+                let penalty = if self.underground == p.is_underground { 0.0 } else { 25.0 };
+                Some((i, d, priority, d + penalty))
+            })
+            .min_by(|a, b| a.2.cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+            .map(|(i, d, _, _)| (i, d))
+    }
+
+    fn ring(self, pins: &[RadarPin], hide_off_floor: bool) -> Option<(usize, OculusRing)> {
+        self.nearest(pins, hide_off_floor, GUIDE_RANGE, true).map(|(i, d)| {
+            (i, if d <= MARK_RANGE { OculusRing::MarkAndGuide } else { OculusRing::GuideOnly })
+        })
+    }
+}
+
 pub struct MMapHitSnapshot {
     view: ViewTransform,
     prefs: OverlayRuntimePrefs,
     drag_opacity: f32,
     player_ug: bool,
+    player: Option<PlayerPosition>,
     pins: Arc<Vec<RadarPin>>,
     scene: Arc<MMapGuideScene>,
     hits: Vec<(usize, f32, f32)>,
@@ -987,6 +1041,10 @@ impl AppCore {
             }
         };
 
+        let collectibles: HashSet<_> = bundle.categories.iter()
+            .filter(|c| enabled_cats.contains(&c.id) && is_oculus_category(&c.name))
+            .map(|c| c.id)
+            .collect();
         let icons: HashMap<i32, Arc<str>> = bundle
             .categories
             .iter()
@@ -1017,6 +1075,7 @@ impl AppCore {
                 icon_url: icons.get(&p.label_id).cloned(),
                 floor_id: p.floor_id.clone(),
                 marked: false,
+                is_oculus: collectibles.contains(&p.label_id),
                 is_underground: p.is_underground,
                 icon_sign: p.icon_sign,
                 z_level: p.z_level,
@@ -1094,11 +1153,10 @@ impl AppCore {
             return None;
         }
 
-        let player_ug = self
-            .telemetry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_underground;
+        let (player_ug, player) = {
+            let t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
+            (t.is_underground, PlayerPosition::from_live(&t).filter(|_| t.map_id == view.map_id))
+        };
 
         if let Some(last) = self
             .last_mmap_hits
@@ -1109,6 +1167,7 @@ impl AppCore {
             && last.view == view
             && last.scene.game_rect == game_rect
             && last.player_ug == player_ug
+            && last.player == player
             && last.drag_opacity == drag_opacity
             && Arc::ptr_eq(&last.pins, &pins)
             && last.scene.pin_guide == guide_card
@@ -1127,12 +1186,14 @@ impl AppCore {
         let margin_top = 24.0 * f64::from(ui_s);
         let margin_bot = 48.0 * f64::from(ui_s);
 
+        let target = player.and_then(|pos| pos.ring(&pins, prefs.hide_off_floor));
+        let floor = player.and_then(|pos| pos.floor).map(|id| id.to_string());
         let mut visible: Vec<(usize, f32, f32, bool)> = Vec::new();
         for (idx, pin) in pins.iter().enumerate() {
             if pin.marked {
                 continue;
             }
-            let same_floor = pin.is_underground == player_ug;
+            let same_floor = is_pin_same_floor(pin, player_ug, floor.as_deref());
             if prefs.hide_off_floor && !same_floor {
                 continue;
             }
@@ -1151,7 +1212,9 @@ impl AppCore {
             return None;
         }
         visible.sort_by(|a, b| {
-            a.3.cmp(&b.3)
+            let highlighted = |idx| target.is_some_and(|(i, _)| i == idx);
+            highlighted(a.0).cmp(&highlighted(b.0))
+                .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.2.total_cmp(&b.2))
                 .then_with(|| a.1.total_cmp(&b.1))
         });
@@ -1246,7 +1309,8 @@ impl AppCore {
 
         for (idx, sx, sy, same_floor) in visible {
             let pin = &pins[idx];
-            if declutter {
+            let oculus = target.filter(|(i, _)| *i == idx).map(|(_, ring)| ring);
+            if declutter && oculus.is_none() {
                 let cell = ((sx / cell_px).floor() as i32, (sy / cell_px).floor() as i32);
                 if !occupied.insert(cell) {
                     continue;
@@ -1271,6 +1335,7 @@ impl AppCore {
                 icon_sign: eff_sign,
                 z_level: pin.z_level,
                 is_selected: is_next,
+                oculus,
                 is_locked: false,
                 scale: if is_next { base_scale * 1.12 } else { base_scale },
                 opacity: (floor_alpha * master_alpha).clamp(0.18, 1.0),
@@ -1310,6 +1375,7 @@ impl AppCore {
             prefs,
             drag_opacity,
             player_ug,
+            player,
             pins,
             scene: Arc::clone(&scene),
             hits,
@@ -1327,7 +1393,7 @@ impl AppCore {
         is_underground: bool,
         floor_id: Option<i32>,
         floor_short: String,
-        spec: DirectMinimapSpec,
+        mut spec: DirectMinimapSpec,
     ) {
         let prefs = self.runtime_prefs();
         if !prefs.minimap_pins_enabled {
@@ -1335,6 +1401,9 @@ impl AppCore {
             return;
         }
         let pins = self.active_pins_for_map(map_id);
+        spec.oculus = PlayerPosition {
+            x: world_x, y: world_y, underground: is_underground, floor: floor_id,
+        }.ring(&pins, spec.hide_off_floor);
         let (route_legs, target_hint) = self.minimap_route(map_id);
         if let Ok(guard) = self.minimap_overlay.lock()
             && let Some(ref ctrl) = *guard
@@ -1486,9 +1555,9 @@ impl AppCore {
             self.set_last_action("Guide Card ditutup".to_owned());
             return;
         }
-        let (map_id, wx, wy, is_ug) = {
+        let (map_id, player) = {
             let t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            let (Some(x), Some(y)) = (t.world_x, t.world_y) else {
+            let Some(player) = PlayerPosition::from_live(&t) else {
                 self.toast.show_toast(
                     "Posisi belum terkunci",
                     "Buka Map (M) sebentar untuk sinkronisasi",
@@ -1498,21 +1567,13 @@ impl AppCore {
                 );
                 return;
             };
-            (t.map_id, x, y, t.is_underground)
+            (t.map_id, player)
         };
         let pins = self.active_pins_for_map(map_id);
-        let best = pins
-            .iter()
-            .filter(|p| !p.marked)
-            .map(|p| {
-                let d = (p.lng - wx).hypot(p.lat - wy);
-                let floor_pen = if p.is_underground == is_ug { 0.0 } else { 25.0 };
-                (p, d, d + floor_pen)
-            })
-            .filter(|(_, d, _)| *d <= 120.0)
-            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let best = player.nearest(&pins, self.runtime_prefs().hide_off_floor, GUIDE_RANGE, false)
+            .map(|(i, distance)| (&pins[i], distance));
 
-        let Some((pin, _, _)) = best else {
+        let Some((pin, _)) = best else {
             self.toast.show_toast(
                 "Tidak ada pin aktif dalam radius 120m",
                 "Aktifkan kategori pin atau Shift+Klik Kiri di Map (M)",
@@ -1608,9 +1669,9 @@ impl AppCore {
     }
 
     pub fn mark_nearest_pin(&self) {
-        let (map_id, wx, wy, is_ug) = {
+        let (map_id, player) = {
             let t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
-            let (Some(x), Some(y)) = (t.world_x, t.world_y) else {
+            let Some(player) = PlayerPosition::from_live(&t) else {
                 self.toast.show_toast(
                     "Posisi belum terkunci",
                     "Buka Map (M) sebentar untuk sinkronisasi",
@@ -1620,21 +1681,13 @@ impl AppCore {
                 );
                 return;
             };
-            (t.map_id, x, y, t.is_underground)
+            (t.map_id, player)
         };
         let pins = self.active_pins_for_map(map_id);
-        let best = pins
-            .iter()
-            .filter(|p| !p.marked)
-            .map(|p| {
-                let d = (p.lng - wx).hypot(p.lat - wy);
-                let floor_pen = if p.is_underground == is_ug { 0.0 } else { 25.0 };
-                (p, d, d + floor_pen)
-            })
-            .filter(|(_, d, _)| *d <= 65.0)
-            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let best = player.nearest(&pins, self.runtime_prefs().hide_off_floor, MARK_RANGE, false)
+            .map(|(i, distance)| (&pins[i], distance));
 
-        let Some((pin, dist, _)) = best else {
+        let Some((pin, dist)) = best else {
             self.audio.play_warning();
             self.toast.show_toast(
                 "Tidak ada pin aktif dalam radius 65m",
@@ -1870,6 +1923,74 @@ pub(crate) mod tests {
         tx: 0.0,
         ty: 0.0,
     };
+
+    #[test]
+    fn oculus_collectibles_exclude_unrelated_plume_names() {
+        for name in ["Anemoculus", "Cryoculus", "Lunoculus", "Crimson Agate",
+                     "Lumenspar", "Plume of Purifying Light", "Spirit Carp"] {
+            assert!(is_oculus_category(name), "{name}");
+        }
+        for name in ["Jadeplume Terrorshroom", "Ancient Scarlet-Plume Finch", "Chest"] {
+            assert!(!is_oculus_category(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn oculus_ring_and_shortcuts_agree_at_both_distance_limits() {
+        let core = fixture(3);
+        let mut pins = core.active_pins_for_map(2).as_ref().clone();
+        let pos = PlayerPosition { x: 0.0, y: 0.0, underground: false, floor: None };
+        pins[1].is_oculus = true;
+        pins[2].is_oculus = true;
+        pins[1].lng = 65.0;
+        pins[2].lng = 120.0;
+        assert_eq!(pos.ring(&pins, false), Some((1, OculusRing::MarkAndGuide)));
+        for radius in [MARK_RANGE, GUIDE_RANGE] {
+            assert_eq!(pos.nearest(&pins, false, radius, false), Some((1, 65.0)));
+        }
+        pins[1].marked = true;
+        assert_eq!(pos.ring(&pins, false), Some((2, OculusRing::GuideOnly)));
+        assert_eq!(pos.nearest(&pins, false, GUIDE_RANGE, false), Some((2, 120.0)));
+        assert_eq!(pos.nearest(&pins, false, MARK_RANGE, false), Some((0, 0.0)));
+        pins[2].lng = 120.01;
+        assert_eq!(pos.ring(&pins, false), None);
+        pins[2].lng = 12.0;
+        pins[2].is_underground = true;
+        pins[2].floor_id = Some("1".into());
+        assert_eq!(pos.ring(&pins, true), None);
+        assert_eq!(pos.nearest(&pins, true, GUIDE_RANGE, false), Some((0, 0.0)));
+        cleanup(&core);
+    }
+
+    #[test]
+    fn oculus_map_highlights_one_and_retargets_after_movement_and_marking() {
+        let core = fixture(3);
+        {
+            let mut bundles = core.public_bundles.lock().unwrap();
+            let bundle = Arc::make_mut(bundles.get_mut(&(2, CatalogLang::En)).unwrap());
+            bundle.categories[0].name = "Spirit Carp".into();
+        }
+        let view = ViewTransform { tx: -100.0, ty: -200.0, ..VIEW };
+        let ring = || {
+            let scene = core.build_mmap_scene(RECT, view, 1.0).unwrap();
+            scene.pins.iter().filter_map(|p| p.oculus.map(|r| (p.x, r))).collect::<Vec<_>>()
+        };
+        assert!(ring().is_empty());
+        {
+            let mut t = core.telemetry.lock().unwrap();
+            t.map_id = 2;
+            t.world_x = Some(0.0);
+            t.world_y = Some(0.0);
+        }
+        assert_eq!(ring(), [(100.0, OculusRing::MarkAndGuide)]);
+        core.telemetry.lock().unwrap().world_x = Some(48.0);
+        assert_eq!(ring(), [(148.0, OculusRing::MarkAndGuide)]);
+        core.apply_mark_change(2, "2", true);
+        assert_eq!(ring(), [(124.0, OculusRing::MarkAndGuide)]);
+        core.telemetry.lock().unwrap().world_x = Some(112.0);
+        assert_eq!(ring(), [(124.0, OculusRing::GuideOnly)]);
+        cleanup(&core);
+    }
 
     #[test]
     fn map_workload() {

@@ -2,7 +2,7 @@ use crate::fonts::{FontWeightRole, HudFonts, TextAlign, TextEffect, TextStyle};
 use crate::layered::{LayeredHandler, LayeredWindowConfig, LayeredWindowCtx, LayeredWindowHost};
 use crate::radar_map::{
     MarkerUiKind, RadarAssetSource, decode_circular_category_icon, decode_image_bytes_to_pixmap,
-    draw_hoyolab_marker, draw_target_beacon_ring,
+    draw_hoyolab_marker, draw_target_beacon_ring, draw_oculus_ring, OculusRing,
 };
 use cosmic_text::{Ellipsize, Wrap};
 use kt_core::frame::RectI32;
@@ -84,6 +84,7 @@ pub struct MMapPinMarker {
     pub icon_sign: i32,
     pub z_level: i32,
     pub is_selected: bool,
+    pub oculus: Option<OculusRing>,
     pub is_locked: bool,
     pub scale: f32,
     pub opacity: f32,
@@ -209,6 +210,10 @@ fn styles(s: f32) -> (TextStyle, TextStyle, TextStyle) {
         TextStyle::new(14.0 * s, FontWeightRole::Semibold, TEXT_SUB),
         TextStyle::new(13.5 * s, FontWeightRole::Semibold, WARN),
     )
+}
+
+fn guide_body_style(s: f32) -> TextStyle {
+    TextStyle::new((16.0 * s).max(13.0), FontWeightRole::Semibold, TEXT_MAIN)
 }
 
 pub fn layout_scene(fonts: &mut HudFonts, sc: &MMapGuideScene) -> Option<SceneLayout> {
@@ -337,19 +342,14 @@ pub fn layout_scene(fonts: &mut HudFonts, sc: &MMapGuideScene) -> Option<SceneLa
 
     let mut pin_guide_box = None;
     if let Some(guide) = &sc.pin_guide {
-        let card_w = (360.0 * s).min(gw - 24.0 * s).max(240.0);
-        let text_w = (card_w - pad * 2.4).max(120.0);
-        let body_m = fonts.measure_text(&guide.body, st_sub, Some(text_w), Wrap::Word, Ellipsize::None);
-        let body_h = body_m.height.clamp(st_sub.line_height_px, 140.0 * s);
-        let img_h = if guide.image_png.is_some() { 165.0 * s } else { 0.0 };
-        let card_h = (pad * 2.4
-            + st_title.line_height_px
-            + st_warn.line_height_px
-            + 8.0 * s
-            + body_h
-            + if img_h > 0.0 { img_h + 10.0 * s } else { 0.0 }
-            + st_warn.line_height_px
-            + 12.0 * s)
+        let card_w = (390.0 * s).max(300.0).min(gw - 24.0 * s);
+        let text_w = (card_w - pad * 2.3).max(80.0);
+        let body = guide_body_style(s);
+        let body_m = fonts.measure_text(&guide.body, body, Some(text_w), Wrap::WordOrGlyph, Ellipsize::None);
+        let body_h = body_m.height.clamp(body.line_height_px, 10.0 * body.line_height_px);
+        let img_h = if guide.image_png.is_some() { 168.0 * s } else { 0.0 };
+        let card_h = (pad * 2.3 + st_title.line_height_px + 2.0 * st_warn.line_height_px
+            + 18.0 * s + body_h + img_h)
             .min(gh - 48.0 * s);
         let right = gw - 24.0 * s;
         let left = (right - card_w).max(12.0 * s);
@@ -712,6 +712,9 @@ fn render_guide_pixmap_with_assets_into<'a>(
                 pin.opacity.clamp(0.0, 1.0),
                 None,
             );
+            if let Some(ring) = pin.oculus {
+                draw_oculus_ring(pm, px_x, px_y, u, ring, pin.opacity, None);
+            }
             if let Some(num) = pin.route_index {
                 let op = pin.opacity.clamp(0.0, 1.0);
                 let bx = px_x + 12.0 * u;
@@ -886,7 +889,9 @@ fn render_guide_pixmap_with_assets_into<'a>(
             cy += img_h + 8.0 * s;
         }
 
-        let avail_body_h = (gb[3] - inner_pad - st_warn.line_height_px - 8.0 * s - cy).max(st_sub.line_height_px);
+        let body = guide_body_style(s);
+        let foot_y = gb[3] - inner_pad - st_warn.line_height_px;
+        let avail_body_h = (foot_y - 8.0 * s - cy).max(body.line_height_px);
         fonts.draw_text(
             &mut pm.as_mut(),
             &guide.body,
@@ -894,14 +899,12 @@ fn render_guide_pixmap_with_assets_into<'a>(
             cy + t.ty,
             Some(max_tw),
             TextAlign::Left,
-            Wrap::Word,
-            Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Lines(4)),
-            st_sub,
+            Wrap::WordOrGlyph,
+            Ellipsize::End(cosmic_text::EllipsizeHeightLimit::Height(avail_body_h)),
+            body,
             SHADOW,
         );
-        let _ = avail_body_h;
 
-        let foot_y = gb[3] - inner_pad - st_warn.line_height_px;
         let foot_line = fonts.truncate_line(&guide.footer, st_warn, max_tw);
         fonts.draw_text(
             &mut pm.as_mut(),
@@ -1198,6 +1201,42 @@ mod tests {
     }
 
     #[test]
+    fn guide_draws_wrapped_text_below_photo_and_above_footer() {
+        let mut fonts = HudFonts::new();
+        let mut sc = scene(MMapGuideStage::Pins);
+        sc.paths.clear();
+        sc.focus_box = None;
+        sc.focus_label.clear();
+        sc.pin_guide = Some(MMapPinGuideCard {
+            title: "Anemoculus".into(),
+            subtitle: "HoYoLAB Map · EN · Pin #1743".into(),
+            body: "Follow the path past the trees and climb up to the statue. ".repeat(5),
+            footer: "Tip 1/1 · Alt+H Close".into(),
+            image_png: Some(Arc::new(Pixmap::new(16, 9).unwrap().encode_png().unwrap())),
+        });
+        for height in [720, 1080, 1440] {
+            sc.game_rect.height = height;
+            sc.game_rect.width = height * 16 / 9;
+            let layout = layout_scene(&mut fonts, &sc).unwrap();
+            let mut slot = None;
+            let mut bank = MMapIconBank::default();
+            let pm = render_guide_pixmap_with_assets_into(
+                &mut fonts, &sc, &layout, None, Some(&mut bank), &mut slot,
+            ).unwrap();
+            let s = ui_scale(sc.game_rect);
+            let (title, _, warn) = styles(s);
+            let b = layout.pin_guide_box.unwrap();
+            let top = b[1] + 187.5 * s + title.line_height_px + warn.line_height_px - layout.bounds[1];
+            let bottom = b[3] - 11.5 * s - warn.line_height_px - layout.bounds[1];
+            let top = top + 4.0 * guide_body_style(s).line_height_px;
+            assert!(bottom > top);
+            let rows = pm.pixels().chunks_exact(pm.width() as usize);
+            assert!(rows.skip(top as usize).take((bottom - top) as usize)
+                .any(|row| row.iter().any(|p| p.red() > 210 && p.green() > 210)));
+        }
+    }
+
+    #[test]
     fn pins_only_scene_draws_markers_inside_bounds() {
         let mut fonts = HudFonts::new();
         let sc = MMapGuideScene {
@@ -1215,6 +1254,7 @@ mod tests {
                 icon_sign: 0,
                 z_level: 0,
                 is_selected: false,
+                oculus: None,
                 is_locked: false,
                 scale: 0.75,
                 opacity: 1.0,
